@@ -213,7 +213,13 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 			!left.NonAuthNonQuotaCooldownUntil.Equal(right.NonAuthNonQuotaCooldownUntil) ||
 			!left.IndependentNonAuthNonQuotaCooldownUntil.Equal(right.IndependentNonAuthNonQuotaCooldownUntil) ||
 			!left.NonAuthNonCapacityCooldownUntil.Equal(right.NonAuthNonCapacityCooldownUntil) ||
-			!left.IndependentNonAuthNonCapacityCooldownUntil.Equal(right.IndependentNonAuthNonCapacityCooldownUntil) {
+			!left.IndependentNonAuthNonCapacityCooldownUntil.Equal(right.IndependentNonAuthNonCapacityCooldownUntil) ||
+			!left.TransientNotFoundUntil.Equal(right.TransientNotFoundUntil) ||
+			!left.IndependentTransientNotFoundUntil.Equal(right.IndependentTransientNotFoundUntil) ||
+			!left.NonTransientNotFoundUntil.Equal(right.NonTransientNotFoundUntil) ||
+			!cooldownErrorEqual(left.NonTransientNotFoundError, right.NonTransientNotFoundError) ||
+			!left.IndependentNonTransientNotFoundUntil.Equal(right.IndependentNonTransientNotFoundUntil) ||
+			!cooldownErrorEqual(left.IndependentNonTransientNotFoundError, right.IndependentNonTransientNotFoundError) {
 			return false
 		}
 	}
@@ -223,10 +229,13 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 // SkipsCredentialCooldown reports outcomes that carry diagnostics only.
 func SkipsCredentialCooldown(err *Error) bool { return shouldSkipCredentialCooldown(err) }
 
-// IsRequestScopedFeedback identifies explicitly request-scoped failures and legacy
-// item-not-persisted responses. Hosts can count these without touching credential state.
+// IsRequestScopedFeedback identifies failures hosts can count without changing
+// credential state, including reports from clients that omitted the scope code.
 func IsRequestScopedFeedback(err *Error) bool {
-	return err != nil && (err.IsRequestScoped() || isRequestScopedNotFoundResultError(err))
+	if err == nil || isForceCooldownError(err) {
+		return false
+	}
+	return err.IsRequestScoped() || err.HTTPStatus == http.StatusMethodNotAllowed || isRequestScopedNotFoundResultError(err)
 }
 
 // IsModelSupportFailure reports errors that suspend a model on this credential.
@@ -283,6 +292,8 @@ func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateReco
 		rec.NonQuota = rec.NonQuota.clone()
 		rec.LastError = cloneError(rec.LastError)
 		rec.NonAuthCredentialLastError = cloneError(rec.NonAuthCredentialLastError)
+		rec.NonTransientNotFoundError = cloneError(rec.NonTransientNotFoundError)
+		rec.IndependentNonTransientNotFoundError = cloneError(rec.IndependentNonTransientNotFoundError)
 		rec.IndependentState = rec.IndependentState.Clone()
 		rec.Quota = rec.Quota.Clone()
 		rec.CooldownSignals = maps.Clone(rec.CooldownSignals)
@@ -290,6 +301,74 @@ func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateReco
 		out[i] = rec
 	}
 	return out
+}
+
+// CredentialRetryWindowActive reports a credential-wide retry window, including
+// one covering a model with no failure state of its own.
+func CredentialRetryWindowActive(quota QuotaState, records []CooldownStateRecord, now time.Time) bool {
+	if quota.Exceeded && quota.Reason == "credential_quota" && quota.NextRecoverAt.After(now) {
+		return true
+	}
+	for _, record := range records {
+		if record.Model == "" && record.CredentialRetryAfter.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// LegacyRequestCooldown identifies a resettable request-error deadline on
+// snapshots predating independent cooldown layers. A quota-owned deadline
+// and a forced cooldown must survive an ordinary request-error reset.
+func LegacyRequestCooldown(last *Error, quota QuotaState, retry time.Time) bool {
+	if retry.IsZero() || (quota.Exceeded && retry.Equal(quota.NextRecoverAt)) || (last != nil && last.Code == ErrorCodeForceCooldown) {
+		return false
+	}
+	if statusCodeFromResult(last) == 0 {
+		return !quota.Exceeded
+	}
+	return LegacyRequestCooldownStatus(statusCodeFromResult(last))
+}
+
+// LegacyRequestCooldownStatus distinguishes historical retry failures from
+// independent account state when the stored deadline has already been reset.
+func LegacyRequestCooldownStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired,
+		http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	}
+	return isTransientCooldownStatus(status)
+}
+
+// Only transient upstream errors honor the reported retry delay on the
+// generic failure path. Keep model, account and legacy snapshots aligned.
+func isTransientCooldownStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
+		return true
+	}
+	return false
+}
+
+// DevinSessionToken resolves the same session identity for quota and execution.
+// Older stored grants can use the OAuth access-token aliases.
+func DevinSessionToken(a *Auth) string {
+	if a == nil {
+		return ""
+	}
+	for _, field := range []string{"api_key", "session_token", "token"} {
+		if token := strings.TrimSpace(a.Attributes[field]); token != "" {
+			return token
+		}
+	}
+	for _, field := range []string{"api_key", "session_token", "access_token", "accessToken"} {
+		if value, ok := a.Metadata[field].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // SchedulingMetadata returns an independent allowlist of the common fields
@@ -318,6 +397,38 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 	}
 	if weight, ok := a.Metadata[AttributeWeight]; ok {
 		out[AttributeWeight] = weight
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "claude":
+		if authRefreshToken(a) != "" {
+			out[claudeRenewalHintKey] = renewalHint(true)
+		}
+	case "codex":
+		if a.hasCodexRefreshGrant(time.Now()) {
+			out[codexRenewalHintKey] = renewalHint(true)
+		}
+	case "antigravity":
+		if hasAntigravityTOSViolation(a) {
+			out[antigravityTOSViolationMetaKey] = true
+		}
+		if scope := AntigravityAICodeScope(a.Metadata); scope != AICodeScopeUnknown {
+			out["aicode_scope_granted"] = scope == AICodeScopeGranted
+		}
+		if project := ResolveAntigravityAICodeQuotaProject(a); project != "" {
+			out["quota_project"] = project
+		}
+		// Preserve the catalog identity verbatim. Trimming control characters
+		// could also turn an invalid quota fallback into a valid project.
+		for _, key := range []string{"project_id", "projectId", "project"} {
+			if value, ok := a.Metadata[key].(string); ok && value != "" {
+				out[key] = value
+			}
+		}
+		for _, key := range []string{"base_url", "user_agent", "auth_mode", "authMode"} {
+			if value, ok := a.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				out[key] = strings.TrimSpace(value)
+			}
+		}
 	}
 	return out
 }

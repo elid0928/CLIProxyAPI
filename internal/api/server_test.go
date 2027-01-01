@@ -1579,7 +1579,7 @@ func TestManagementResponseExposesPluginSupportHeaderForCORS(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
 
 	server := newTestServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 	req.Header.Set("Origin", "http://127.0.0.1:5173")
 	rr := httptest.NewRecorder()
 	server.engine.ServeHTTP(rr, req)
@@ -1613,9 +1613,9 @@ func TestOAuthCallbackRouteSkipsManagementKeyMiddleware(t *testing.T) {
 	if errRegister := managementHandlers.RegisterPluginOAuthSession(state, "gemini-cli", nil); errRegister != nil {
 		t.Fatalf("register plugin oauth session: %v", errRegister)
 	}
-	defer managementHandlers.CompleteOAuthSession(state)
+	defer managementHandlers.CancelOAuthSession(state)
 
-	req := httptest.NewRequest(http.MethodGet, "/v0/management/oauth-callback?state="+state+"&code=test-code", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/callback?state="+state+"&code=test-code", nil)
 	rr := httptest.NewRecorder()
 	server.engine.ServeHTTP(rr, req)
 
@@ -1668,7 +1668,7 @@ func TestManagementUsageRequiresManagementAuthAndPopsArray(t *testing.T) {
 	redisqueue.Enqueue([]byte(`{"id":1}`))
 	redisqueue.Enqueue([]byte(`{"id":2}`))
 
-	missingKeyReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
+	missingKeyReq := httptest.NewRequest(http.MethodGet, "/v8/management/observability/usage/queue?count=2", nil)
 	missingKeyRR := httptest.NewRecorder()
 	server.engine.ServeHTTP(missingKeyRR, missingKeyReq)
 	if missingKeyRR.Code != http.StatusUnauthorized {
@@ -1683,7 +1683,15 @@ func TestManagementUsageRequiresManagementAuthAndPopsArray(t *testing.T) {
 		t.Fatalf("usage stats status = %d, want %d body=%s", statsRR.Code, http.StatusOK, statsRR.Body.String())
 	}
 
-	authReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
+	legacyReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
+	legacyReq.Header.Set("Authorization", "Bearer test-management-key")
+	legacyRR := httptest.NewRecorder()
+	server.engine.ServeHTTP(legacyRR, legacyReq)
+	if legacyRR.Code != http.StatusNotFound {
+		t.Fatalf("legacy usage status = %d, want %d body=%s", legacyRR.Code, http.StatusNotFound, legacyRR.Body.String())
+	}
+
+	authReq := httptest.NewRequest(http.MethodGet, "/v8/management/observability/usage/queue?count=2", nil)
 	authReq.Header.Set("Authorization", "Bearer test-management-key")
 	authRR := httptest.NewRecorder()
 	server.engine.ServeHTTP(authRR, authReq)
@@ -1821,7 +1829,7 @@ func TestHomeEnabledHidesManagementEndpointsAndControlPanel(t *testing.T) {
 	server.cfg.Home.Enabled = true
 
 	t.Run("management endpoints return 404", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+		req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 		req.Header.Set("Authorization", "Bearer test-management-key")
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
@@ -1932,7 +1940,10 @@ func TestExampleAPIKeySafeModeShowsWarningAndKeepsManagement(t *testing.T) {
 	})
 
 	t.Run("management endpoints still work", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+		if errWrite := os.WriteFile(server.configFilePath, []byte("port: 8317\n"), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 		req.Header.Set("Authorization", "Bearer test-management-key")
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
@@ -4279,4 +4290,87 @@ func testServerResponsesWebsocketReauthorizesEachTurn(t *testing.T, requestLog b
 			t.Error("expected a completed request log for the revoked credential")
 		}
 	})
+}
+
+func TestHomePiModelsOpenAIGrammarToolsDistinctFromBridgedApplyPatch(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.Home.Enabled = true
+	engine := gin.New()
+	engine.GET("/v1/models", server.unifiedModelsHandler(nil, nil))
+	manager := server.handlers.AuthManager
+	cfg := &proxyconfig.Config{}
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(cfg))
+	manager.RegisterExecutor(executor.NewOpenAICompatExecutor("home-custom", cfg))
+
+	client := newHomeCatalogClient(t, `{
+		"codex":[
+			{"id":"gpt-5.5"},
+			{"id":"gpt-reserve"},
+			{"id":"gpt-image-2"},
+			{"id":"home-grammar-mixed"},
+			{"id":"gpt-6-astra","supportedInputModalities":["text"]},
+			{"id":"gpt-6-astra","supportedInputModalities":["image"]},
+			{"id":"gpt-6-sol","supportedInputModalities":["text"],"supportedOutputModalities":["image"]},
+			{"id":"gpt-6-luna","type":"openai-image"},
+			{"id":"gpt-5.6-sol","name":"gpt-image-2"}
+		],
+		"home-custom":[{"id":"home-grammar-bridged"},{"id":"home-grammar-mixed"},{"id":"team/gpt-5.5"}]
+	}`)
+	previousHome := home.Current()
+	home.SetCurrent(client)
+	t.Cleanup(func() { home.SetCurrent(previousHome) })
+
+	for _, enableApplyPatch := range []bool{false, true} {
+		server.cfg.Client.Codex.EnableApplyPatch = enableApplyPatch
+		t.Run(fmt.Sprintf("enable-apply-patch=%t", enableApplyPatch), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=pi", nil)
+			req.Header.Set("Authorization", "Bearer test-key")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, body=%s", recorder.Code, recorder.Body.String())
+			}
+			var response struct {
+				Models []map[string]any `json:"models"`
+			}
+			if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &response); errUnmarshal != nil {
+				t.Fatalf("decode Home catalog: %v", errUnmarshal)
+			}
+			entries := make(map[string]map[string]any, len(response.Models))
+			for _, entry := range response.Models {
+				entries[entry["slug"].(string)] = entry
+			}
+			for _, id := range []string{"gpt-5.5", "gpt-reserve"} {
+				if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != true {
+					t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want true", id, got, ok)
+				}
+			}
+			for _, id := range []string{"gpt-image-2", "home-grammar-bridged", "home-grammar-mixed", "team/gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol"} {
+				if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != false {
+					t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want false", id, got, ok)
+				}
+			}
+			if enableApplyPatch {
+				for _, id := range []string{"home-grammar-bridged", "home-grammar-mixed", "team/gpt-5.5"} {
+					if got := entries[id]["apply_patch_tool_type"]; got != "freeform" {
+						t.Errorf("%s apply_patch_tool_type = %#v, want freeform", id, got)
+					}
+				}
+			}
+		})
+	}
+
+	server.cfg.Client.Codex.EnableApplyPatch = true
+	for _, version := range []string{"", "0.153.4", "cpa", "PI"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+version, nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("version %q status = %d", version, recorder.Code)
+		}
+		if strings.Contains(recorder.Body.String(), "supports_openai_grammar_tools") {
+			t.Errorf("version %q leaked supports_openai_grammar_tools", version)
+		}
+	}
 }
