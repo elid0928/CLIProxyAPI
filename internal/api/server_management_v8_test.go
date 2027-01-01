@@ -316,3 +316,32 @@ func TestManagementV8PluginsExposesRuntimePriorityOnlyOnV8(t *testing.T) {
 		t.Fatalf("deprecated v0 configured-only exposed priority = %s", p.Raw)
 	}
 }
+
+func TestManagementV8CredentialsWarmupRoute(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+	server := newTestServer(t)
+
+	unauthReq := httptest.NewRequest(http.MethodPost, "/v8/management/credentials/warmup", strings.NewReader(`{"provider":"all"}`))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthRec := httptest.NewRecorder()
+	server.engine.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated warmup status = %d, want 401 body=%s", unauthRec.Code, unauthRec.Body.String())
+	}
+
+	authReq := httptest.NewRequest(http.MethodPost, "/v8/management/credentials/warmup", strings.NewReader(`{"provider":"codex"}`))
+	authReq.Header.Set("Authorization", "Bearer test-management-key")
+	authReq.Header.Set("Content-Type", "application/json")
+	authRec := httptest.NewRecorder()
+	server.engine.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("authenticated warmup status = %d, want 200 body=%s", authRec.Code, authRec.Body.String())
+	}
+	parsed := ojson.Parse(authRec.Body.String())
+	if got := parsed.Get("scope").String(); got != "codex" {
+		t.Fatalf("warmup scope = %q, want codex body=%s", got, authRec.Body.String())
+	}
+	if got := parsed.Get("status").String(); got != "ok" {
+		t.Fatalf("warmup status = %q, want ok body=%s", got, authRec.Body.String())
+	}
+}
